@@ -79,10 +79,14 @@ export class CreateUseCase extends BaseUseCase<IInput, IDeps, ISuccessData> {
     const createResponse = await this.deps.createRepository.handle(customerPreferenceEntity.data);
 
     // Send the email verification message to the user.
+    const locations = customerPreferenceEntity.data.locations
+      ?.map(l => (typeof l === 'string' ? l : l.label))
+      .join(' | ') || '-';
+
     await this.deps.emailService.send(
       {
         to: emailConfig.admin,
-        subject: `Property Recommendation Request from ${customerPreferenceEntity.data.name} (${customerPreferenceEntity.data.whatsapp}) -- ${customerPreferenceEntity.data.locations?.join(', ')}`,
+        subject: `Property Recommendation Request from ${customerPreferenceEntity.data.name} (${customerPreferenceEntity.data.whatsapp}) -- ${locations}`,
         template: 'modules/customer-preferences/emails/submission.hbs',
         context: {
           domain: apiConfig.clientUrl,

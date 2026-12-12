@@ -20,6 +20,13 @@ export interface IRetrieveManyRawOutput {
   pagination: IPagination
 }
 
+interface IPreferenceLocation {
+  type: 'city' | 'district' | 'village'
+  name: string
+  district_name?: string
+  city_name?: string
+}
+
 export class RetrieveManyRepository implements IRetrieveManyRepository {
   constructor(
     public database: IDatabase,
@@ -63,6 +70,9 @@ export class RetrieveManyRepository implements IRetrieveManyRepository {
           is_archived: item.is_archived,
           created_at: item.created_at,
           created_by: item.created_by,
+          match_score: item.match_score,
+          location_matched: item.location_matched,
+          price_matched: item.price_matched,
         };
       }),
       pagination: response.pagination,
@@ -92,11 +102,11 @@ export class RetrieveManyRepository implements IRetrieveManyRepository {
     const budgetMin = this.getBudget(query['preferences.budget_min']);
     const budgetMax = this.getBudget(query['preferences.budget_max']);
 
-    const pipeline: IPipeline[] = [
+    return [
       {
         $addFields: {
           location_matched: locations.length > 0
-            ? { $in: ['$city', locations] }
+            ? { $or: locations.map(location => this.locationCondition(location)) }
             : false,
 
           price_matched: budgetMin !== undefined && budgetMax !== undefined
@@ -144,21 +154,64 @@ export class RetrieveManyRepository implements IRetrieveManyRepository {
         },
       },
     ];
-
-    return pipeline;
   }
 
-  private getPreferenceLocations(query: IQuery): string[] {
-    return Object.entries(query)
-      .filter(([key]) => /^preferences\.locations\[\d+\]$/.test(key))
-      .sort(([keyA], [keyB]) => {
-        const indexA = Number(keyA.match(/\[(\d+)\]$/)?.[1] ?? 0);
-        const indexB = Number(keyB.match(/\[(\d+)\]$/)?.[1] ?? 0);
+  /**
+   * Parses flattened query keys such as
+   * `preferences.locations[0].type`, `preferences.locations[0][type]`,
+   * or a plain `preferences.locations[0]=Surabaya` (legacy, treated as a city).
+   */
+  private getPreferenceLocations(query: IQuery): IPreferenceLocation[] {
+    const grouped = new Map<number, Record<string, string>>();
 
-        return indexA - indexB;
-      })
-      .map(([, value]) => String(value).trim())
-      .filter(Boolean);
+    for (const [key, value] of Object.entries(query)) {
+      const match = key.match(/^preferences\.locations\[(\d+)\](?:\.(\w+)|\[(\w+)\])?$/);
+      if (!match) continue;
+
+      const index = Number(match[1]);
+      const field = match[2] ?? match[3] ?? 'name';
+      const item = grouped.get(index) ?? {};
+      item[field] = String(value).trim();
+      grouped.set(index, item);
+    }
+
+    return [...grouped.entries()]
+      .sort(([a], [b]) => a - b)
+      .map(([, item]) => ({
+        type: (['city', 'district', 'village'].includes(item['type'] ?? '')
+          ? item['type']
+          : 'city') as IPreferenceLocation['type'],
+        name: item['name'] ?? '',
+        district_name: item['district_name'] || undefined,
+        city_name: item['city_name'] || undefined,
+      }))
+      .filter(item => item.name);
+  }
+
+  /** Case-insensitive exact match on a document field */
+  private eqName(field: string, value: string) {
+    return { $eq: [{ $toLower: { $ifNull: [`$${field}`, ''] } }, value.toLowerCase()] };
+  }
+
+  private locationCondition(location: IPreferenceLocation) {
+    const conditions: Record<string, unknown>[] = [];
+
+    if (location.type === 'city') {
+      conditions.push(this.eqName('city', location.name));
+    }
+
+    if (location.type === 'district') {
+      conditions.push(this.eqName('district', location.name));
+      if (location.city_name) conditions.push(this.eqName('city', location.city_name));
+    }
+
+    if (location.type === 'village') {
+      conditions.push(this.eqName('village', location.name));
+      if (location.district_name) conditions.push(this.eqName('district', location.district_name));
+      if (location.city_name) conditions.push(this.eqName('city', location.city_name));
+    }
+
+    return { $and: conditions };
   }
 
   private pipeQueryFilter(query: IQuery): IPipeline[] {
@@ -192,12 +245,6 @@ export class RetrieveManyRepository implements IRetrieveManyRepository {
               $options: 'i',
             },
           },
-          // {
-          //   'promos.description': {
-          //     $regex: query?.['search.promos'],
-          //     $options: 'i',
-          //   },
-          // },
         ],
       });
     }
@@ -277,6 +324,8 @@ export class RetrieveManyRepository implements IRetrieveManyRepository {
           created_at: 1,
           created_by: 1,
           match_score: 1,
+          location_matched: 1,
+          price_matched: 1,
         },
       },
     ];
